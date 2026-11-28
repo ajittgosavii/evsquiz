@@ -5,6 +5,7 @@ import os
 import time
 from datetime import datetime
 
+import subjects as bank
 from db import init_db, save_attempt, get_dashboard_stats, get_attempt_details, get_all_attempts
 
 # Initialize database
@@ -12,7 +13,7 @@ init_db()
 
 # Page config
 st.set_page_config(
-    page_title="EVS & EST Quiz Engine",
+    page_title="Quiz Engine",
     page_icon="🌿",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -106,23 +107,32 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-QUESTIONS_PATH = os.path.join(os.path.dirname(__file__), "questions.json")
+@st.cache_data
+def load_subjects():
+    """Load the subject registry (subject -> sets)."""
+    return bank.load_subjects()
 
 
 @st.cache_data
 def load_questions():
-    """Load questions from JSON file."""
-    if not os.path.exists(QUESTIONS_PATH):
-        return []
-    with open(QUESTIONS_PATH, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    """Load questions from JSON file, tagging each with its subject."""
+    return bank.attach_subjects(bank.load_question_file(), load_subjects())
 
 
-def save_questions(questions):
-    """Save questions to JSON file and clear cache."""
-    with open(QUESTIONS_PATH, 'w', encoding='utf-8') as f:
-        json.dump(questions, f, indent=2, ensure_ascii=False)
+def save_bank(subjects=None, questions=None, message="Update question bank"):
+    """Persist subjects/questions (and sync to GitHub if configured), then clear caches."""
+    ok, note = bank.save_bank(subjects=subjects, questions=questions, message=message)
+    load_subjects.clear()
     load_questions.clear()
+    st.session_state['bank_save_note'] = (ok, note)
+    return ok, note
+
+
+def count_by(questions, field):
+    counts = {}
+    for q in questions:
+        counts[q.get(field)] = counts.get(q.get(field), 0) + 1
+    return counts
 
 
 def init_session_state():
@@ -164,22 +174,19 @@ def navigate(page):
 
 def home_page(all_questions):
     """Render the home/configuration page."""
-    st.markdown('<div class="main-header"><h1>🌿 EVS, EST & KIDO Quiz Engine</h1><p>Environmental Studies Test Platform</p></div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header"><h1>🌿 Quiz Engine</h1><p>Practice and test across all subjects</p></div>', unsafe_allow_html=True)
 
-    evs_qs  = [q for q in all_questions if q.get('section') == 'EVS']
-    est_qs  = [q for q in all_questions if q.get('section') == 'EST']
-    kido_sections = ['KIDO-01', 'KIDO-02', 'KIDO-03', 'KIDO-04', 'KIDO-05']
-    kido_qs = [q for q in all_questions if q.get('section') in kido_sections]
+    subjects = load_subjects()
+    subject_counts = count_by(all_questions, 'subject')
 
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        st.markdown(f'<div class="stats-box"><h2>{len(all_questions)}</h2><p>Total Questions</p></div>', unsafe_allow_html=True)
-    with col2:
-        st.markdown(f'<div class="stats-box"><h2>{len(evs_qs)}</h2><p>EVS Questions</p></div>', unsafe_allow_html=True)
-    with col3:
-        st.markdown(f'<div class="stats-box"><h2>{len(est_qs)}</h2><p>EST Questions</p></div>', unsafe_allow_html=True)
-    with col4:
-        st.markdown(f'<div class="stats-box"><h2>{len(kido_qs)}</h2><p>KIDO Questions</p></div>', unsafe_allow_html=True)
+    # Stat tiles: total + one per subject (wrapping rows of 4)
+    tiles = [("Total Questions", len(all_questions))] + \
+            [(s['name'], subject_counts.get(s['name'], 0)) for s in subjects]
+    for row_start in range(0, len(tiles), 4):
+        cols = st.columns(4)
+        for col, (label, n) in zip(cols, tiles[row_start:row_start + 4]):
+            with col:
+                st.markdown(f'<div class="stats-box"><h2>{n}</h2><p>{label}</p></div>', unsafe_allow_html=True)
 
     st.markdown("---")
     st.subheader("Configure Your Quiz")
@@ -187,20 +194,46 @@ def home_page(all_questions):
     col_a, col_b = st.columns(2)
 
     with col_a:
-        section = st.selectbox(
-            "Select Section",
-            ["All", "EVS", "EST", "KIDO-01", "KIDO-02", "KIDO-03", "KIDO-04", "KIDO-05"],
-            help="Choose which section to practice"
+        subject_names = [s['name'] for s in subjects]
+        subject = st.selectbox(
+            "Select Subject",
+            ["All"] + subject_names,
+            format_func=lambda n: n if n == "All" else f"{n} ({subject_counts.get(n, 0)} questions)",
+            help="Choose which subject to practice"
         )
 
-        max_q = min(200, len(all_questions)) if len(all_questions) > 0 else 5
-        num_questions = st.slider(
-            "Number of Questions",
-            min_value=5,
-            max_value=max_q,
-            value=min(20, max_q),
-            step=5
-        )
+        set_name = "All"
+        if subject != "All":
+            sets = next(s['sets'] for s in subjects if s['name'] == subject)
+            if len(sets) > 1:
+                set_counts = count_by([q for q in all_questions if q.get('subject') == subject], 'section')
+                set_name = st.selectbox(
+                    "Select Set",
+                    ["All"] + sets,
+                    format_func=lambda n: n if n == "All" else f"{n} ({set_counts.get(n, 0)})",
+                )
+
+        pool = all_questions
+        if subject != "All":
+            pool = [q for q in pool if q.get('subject') == subject]
+        if set_name != "All":
+            pool = [q for q in pool if q.get('section') == set_name]
+
+        max_q = min(200, len(pool))
+        if max_q >= 5:
+            num_questions = st.slider(
+                "Number of Questions",
+                min_value=5,
+                max_value=max_q,
+                value=min(20, max_q),
+                step=5
+            )
+        else:
+            num_questions = max_q
+            if max_q == 0:
+                st.info("No questions in this selection yet. An admin can upload a PDF for it.")
+            else:
+                st.caption(f"{max_q} question(s) available.")
 
     with col_b:
         difficulty = st.selectbox(
@@ -219,14 +252,12 @@ def home_page(all_questions):
     )
 
     if st.button("Start Quiz", type="primary", use_container_width=True):
-        if len(all_questions) == 0:
-            st.warning("No questions loaded. Upload a PDF first!")
+        if len(pool) == 0:
+            st.warning("No questions in this selection yet. An admin can upload a PDF for it.")
             return
 
-        filtered = all_questions.copy()
-
-        if section != "All":
-            filtered = [q for q in filtered if q.get('section') == section]
+        # Deep copy: option shuffling below must not mutate the cached question bank
+        filtered = [json.loads(json.dumps(q)) for q in pool]
 
         if difficulty == "1 Mark (Easy)":
             filtered = [q for q in filtered if q.get('marks', 1) == 1]
@@ -263,7 +294,13 @@ def home_page(all_questions):
         st.session_state.show_answer = {}
         st.session_state.quiz_started = True
         st.session_state.time_start = time.time()
-        st.session_state.quiz_section_filter = section
+        if subject == "All":
+            section_label = "All"
+        elif set_name == "All" or set_name == subject:
+            section_label = subject
+        else:
+            section_label = f"{subject} / {set_name}"
+        st.session_state.quiz_section_filter = section_label
         st.session_state.result_saved = False
         st.session_state.mode = 'practice' if 'Practice' in quiz_mode else 'test'
         st.session_state.page = 'quiz'
@@ -289,7 +326,7 @@ def practice_mode():
 
     col_h1, col_h2, col_h3 = st.columns([2, 1, 1])
     with col_h1:
-        st.markdown(f"**Question {idx + 1} of {len(questions)}** | Section: {q.get('section', 'EVS')} | Marks: {q.get('marks', 1)}")
+        st.markdown(f"**Question {idx + 1} of {len(questions)}** | {q.get('subject') or q.get('section', '')}{'' if q.get('section') in (None, q.get('subject')) else ' / ' + q.get('section')} | Marks: {q.get('marks', 1)}")
     with col_h2:
         st.markdown(f"**Answered:** {answered_count}/{len(questions)}")
     with col_h3:
@@ -391,7 +428,7 @@ def test_mode():
 
     col_h1, col_h2, col_h3 = st.columns([2, 1, 1])
     with col_h1:
-        st.markdown(f"**Question {idx + 1} of {len(questions)}** | Section: {q.get('section', 'EVS')} | Marks: {q.get('marks', 1)}")
+        st.markdown(f"**Question {idx + 1} of {len(questions)}** | {q.get('subject') or q.get('section', '')}{'' if q.get('section') in (None, q.get('subject')) else ' / ' + q.get('section')} | Marks: {q.get('marks', 1)}")
     with col_h2:
         st.markdown(f"**Answered:** {len(st.session_state.answers)}/{len(questions)}")
     with col_h3:
@@ -586,210 +623,286 @@ def show_results():
             st.rerun()
 
 
-# --------------- PDF UPLOAD PAGE ---------------
+# --------------- ADMIN PAGE ---------------
 
-def pdf_upload_page():
-    """Page for uploading and parsing PDF question files."""
-    st.markdown('<div class="main-header"><h1>📄 Upload Question PDF</h1><p>Parse questions from PDF files and add to the question bank</p></div>', unsafe_allow_html=True)
+def _show_save_note():
+    note = st.session_state.pop('bank_save_note', None)
+    if note:
+        ok, text = note
+        (st.success if ok else st.warning)(text)
 
-    all_questions = load_questions()
-    st.info(f"Current question bank: **{len(all_questions)}** questions")
 
-    st.markdown("### Upload PDF File")
-    st.markdown("""
-    **Supported PDF formats:**
-    - Questions numbered (1, 2, 3...)
-    - Options labeled (a) (b) (c) (d) or A. B. C. D.
-    - Answer line: `Answer: (A)` / `Answer: A` / `Ans: A`
-    - Marks line (optional): `Marks: 1` or `Marks: 2`
-    - **Text-based PDFs** parse instantly · **Image/scanned PDFs** use OCR automatically
-    """)
+def _confirm_button(label, key, on_confirm):
+    """Two-step delete button: first click asks, second click runs on_confirm()."""
+    confirm_key = f"confirm_{key}"
+    if st.session_state.get(confirm_key):
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Yes, delete", key=f"yes_{key}", type="primary", use_container_width=True):
+                st.session_state.pop(confirm_key, None)
+                on_confirm()
+                st.rerun()
+        with c2:
+            if st.button("Cancel", key=f"no_{key}", use_container_width=True):
+                st.session_state.pop(confirm_key, None)
+                st.rerun()
+    elif st.button(label, key=key, use_container_width=True):
+        st.session_state[confirm_key] = True
+        st.rerun()
 
-    with st.expander("ℹ️ OCR Setup — for scanned / image-based PDFs"):
-        st.markdown("""
-**OCR is built-in** — no extra setup needed for most cases.
 
-The app tries two OCR engines automatically:
-
-| Engine | Speed | Setup |
-|--------|-------|-------|
-| **pytesseract** *(fast)* | ~0.5 s/page | `pip install pytesseract Pillow` + [Tesseract binary](https://github.com/UB-Mannheim/tesseract/wiki) |
-| **easyocr** *(no binary)* | ~3–8 s/page | already installed — downloads ~45 MB model on first use |
-
-**Install Tesseract on Windows (recommended for speed):**
-```
-winget install UB-Mannheim.TesseractOCR
-```
-        """)
-
-    uploaded_file = st.file_uploader(
-        "Choose a PDF file",
-        type=['pdf'],
-        help="Upload a PDF containing MCQ questions with answers"
-    )
-
-    if uploaded_file is not None:
-        st.success(f"File uploaded: **{uploaded_file.name}** ({uploaded_file.size / 1024:.1f} KB)")
-
-        section_default = st.selectbox(
-            "Default section for questions in this PDF",
-            ["EVS (Auto-detect EST)", "EST (Auto-detect EVS)",
-             "KIDO-01", "KIDO-02", "KIDO-03", "KIDO-04", "KIDO-05"],
-            help="Choose EVS or EST to auto-detect section headers; choose a KIDO set to tag all questions with that set number"
+def admin_login():
+    st.markdown('<div class="main-header"><h1>🔐 Admin</h1><p>Manage subjects and upload question PDFs</p></div>', unsafe_allow_html=True)
+    if not bank.admin_password_configured():
+        st.warning(
+            "The admin area is locked because no admin password is set. "
+            "Add `ADMIN_PASSWORD = \"...\"` to the app's secrets "
+            "(Streamlit Cloud: App settings → Secrets; locally: `.streamlit/secrets.toml`)."
         )
-        if "EVS" in section_default:
-            section_default = "EVS"
-        elif "EST" in section_default:
-            section_default = "EST"
-        # else: already one of KIDO-01…KIDO-05, use as-is
-
-        if st.button("Parse PDF", type="primary", use_container_width=True):
-            from parse_pdf import parse_from_pdf_bytes
-            pdf_bytes = uploaded_file.read()
-
-            status_box = st.empty()
-            progress_bar = st.empty()
-            status_box.info("⏳ Extracting text from PDF...")
-
-            def on_progress(current, total):
-                pct = current / total
-                progress_bar.progress(pct, text=f"OCR: page {current} / {total}")
-                status_box.info(f"🔍 Running OCR — page {current} of {total}  (this may take a minute for large files)")
-
-            try:
-                new_questions, raw_text, extractor = parse_from_pdf_bytes(
-                    pdf_bytes,
-                    default_section=section_default,
-                    progress_cb=on_progress,
-                )
-                status_box.empty()
-                progress_bar.empty()
-
-                if len(new_questions) == 0:
-                    st.error("No questions could be parsed from the PDF. Please check the format.")
-                    with st.expander("🔍 Debug: raw extracted text (first 3000 chars)"):
-                        st.caption(f"Extractor used: {extractor}")
-                        st.code(
-                            raw_text[:3000] if raw_text and raw_text.strip()
-                            else "(empty — PDF may use an unsupported encoding)"
-                        )
-                    st.markdown("**Troubleshooting tips:**")
-                    st.markdown("- Ensure questions are numbered (1, 2, 3...)")
-                    st.markdown("- Options should be labeled (a) (b) (c) (d) or A. B. C. D.")
-                    st.markdown("- Each question needs an `Answer: (X)` line")
-                    if "OCR" in extractor:
-                        st.warning(
-                            "OCR was used. If results are empty, install Tesseract for better accuracy: "
-                            "`winget install UB-Mannheim.TesseractOCR`"
-                        )
-                else:
-                    ocr_note = f" via {extractor}" if "OCR" in extractor else ""
-                    st.success(f"Parsed **{len(new_questions)}** questions{ocr_note}")
-                    st.session_state['parsed_questions'] = new_questions
-                    st.session_state['pdf_name'] = uploaded_file.name
-                    st.rerun()
-            except Exception as e:
-                status_box.empty()
-                progress_bar.empty()
-                st.error(f"Error parsing PDF: {e}")
-                import traceback
-                st.code(traceback.format_exc())
-
-    # Show parsed preview
-    if 'parsed_questions' in st.session_state and st.session_state['parsed_questions']:
-        new_questions = st.session_state['parsed_questions']
-        pdf_name = st.session_state.get('pdf_name', 'uploaded file')
-
-        st.markdown("---")
-        st.subheader(f"Parsed {len(new_questions)} questions from {pdf_name}")
-
-        evs_count = sum(1 for q in new_questions if q.get('section') == 'EVS')
-        est_count = sum(1 for q in new_questions if q.get('section') == 'EST')
-        m1_count = sum(1 for q in new_questions if q.get('marks', 1) == 1)
-        m2_count = sum(1 for q in new_questions if q.get('marks', 1) == 2)
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Total Parsed", len(new_questions))
-        c2.metric("EVS", evs_count)
-        c3.metric("EST", est_count)
-        c4.metric("1-mark / 2-mark", f"{m1_count} / {m2_count}")
-
-        # Preview first few questions
-        st.markdown("**Preview (first 5 questions):**")
-        for i, q in enumerate(new_questions[:5]):
-            with st.expander(f"Q{i+1}: {q['question'][:80]}..."):
-                for key in sorted(q['options'].keys()):
-                    prefix = "✅ " if key == q['answer'] else "   "
-                    st.markdown(f"{prefix}**{key}.** {q['options'][key]}")
-                st.markdown(f"*Section: {q.get('section', 'EVS')} | Marks: {q.get('marks', 1)} | Answer: {q['answer']}*")
-
-        st.markdown("---")
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            if st.button("Replace All Questions", type="secondary", use_container_width=True):
-                # Re-index
-                for i, q in enumerate(new_questions):
-                    q['id'] = i + 1
-                save_questions(new_questions)
-                st.session_state.pop('parsed_questions', None)
-                st.session_state.pop('pdf_name', None)
-                st.success(f"Replaced question bank with {len(new_questions)} questions!")
+        return
+    with st.form("admin_login"):
+        pw = st.text_input("Admin password", type="password")
+        if st.form_submit_button("Sign in", type="primary"):
+            if bank.check_admin_password(pw):
+                st.session_state.admin_ok = True
                 st.rerun()
-
-        with col2:
-            if st.button("Add to Existing Questions", type="primary", use_container_width=True):
-                existing = load_questions()
-                max_id = max((q.get('id', 0) for q in existing), default=0)
-                for i, q in enumerate(new_questions):
-                    q['id'] = max_id + i + 1
-                combined = existing + new_questions
-                save_questions(combined)
-                st.session_state.pop('parsed_questions', None)
-                st.session_state.pop('pdf_name', None)
-                st.success(f"Added {len(new_questions)} questions. Total: {len(combined)}")
-                st.rerun()
-
-        with col3:
-            if st.button("Cancel", use_container_width=True):
-                st.session_state.pop('parsed_questions', None)
-                st.session_state.pop('pdf_name', None)
-                st.rerun()
-
-    # ── Manage Question Bank ──────────────────────────────────────────────────
-    st.markdown("---")
-    st.markdown("### Manage Question Bank")
-    all_qs = load_questions()
-    sections = sorted({q.get("section", "Unknown") for q in all_qs})
-    section_counts = {s: sum(1 for q in all_qs if q.get("section") == s) for s in sections}
-
-    for sec in sections:
-        col_sec, col_btn = st.columns([3, 1])
-        with col_sec:
-            st.write(f"**{sec}** — {section_counts[sec]} questions")
-        with col_btn:
-            btn_key = f"delete_section_{sec}"
-            confirm_key = f"confirm_delete_{sec}"
-            if st.session_state.get(confirm_key):
-                c1, c2 = st.columns(2)
-                with c1:
-                    if st.button("Yes, delete", key=f"yes_{sec}", type="primary", use_container_width=True):
-                        remaining = [q for q in all_qs if q.get("section") != sec]
-                        for i, q in enumerate(remaining, 1):
-                            q["id"] = i
-                        save_questions(remaining)
-                        st.session_state.pop(confirm_key, None)
-                        st.success(f"Deleted all {section_counts[sec]} {sec} questions.")
-                        st.rerun()
-                with c2:
-                    if st.button("Cancel", key=f"no_{sec}", use_container_width=True):
-                        st.session_state.pop(confirm_key, None)
-                        st.rerun()
             else:
-                if st.button(f"Delete all {sec}", key=btn_key, use_container_width=True):
-                    st.session_state[confirm_key] = True
-                    st.rerun()
+                st.error("Wrong password.")
+
+
+def admin_page():
+    if not st.session_state.get('admin_ok'):
+        admin_login()
+        return
+
+    st.markdown('<div class="main-header"><h1>🛠️ Admin</h1><p>Subjects, PDF upload and the question bank</p></div>', unsafe_allow_html=True)
+    _show_save_note()
+    if not bank.github_sync_configured():
+        st.caption("⚠️ GitHub sync is off: changes are saved on this server only and Streamlit Cloud "
+                   "loses them on reboot. Set the GITHUB_TOKEN secret to commit every change to the repo.")
+
+    tab_subj, tab_upload, tab_bank = st.tabs(["Subjects", "Upload PDF", "Question Bank"])
+    with tab_subj:
+        admin_subjects_tab()
+    with tab_upload:
+        admin_upload_tab()
+    with tab_bank:
+        admin_bank_tab()
+
+    st.markdown("---")
+    if st.button("Sign out of admin"):
+        st.session_state.admin_ok = False
+        st.rerun()
+
+
+def admin_subjects_tab():
+    subjects = json.loads(json.dumps(load_subjects()))
+    questions = load_questions()
+    set_counts = count_by(questions, 'section')
+    subject_counts = count_by(questions, 'subject')
+
+    st.markdown("### Subjects")
+    for s in subjects:
+        with st.expander(f"**{s['name']}** — {subject_counts.get(s['name'], 0)} questions, {len(s['sets'])} set(s)"):
+            for set_name in s['sets']:
+                c1, c2 = st.columns([3, 1])
+                c1.write(f"• {set_name} — {set_counts.get(set_name, 0)} questions")
+                if len(s['sets']) > 1:
+                    with c2:
+                        def _drop_set(subj=s['name'], sn=set_name):
+                            subs = json.loads(json.dumps(load_subjects()))
+                            for x in subs:
+                                if x['name'] == subj:
+                                    x['sets'] = [t for t in x['sets'] if t != sn]
+                            remaining = bank.renumber([q for q in load_questions() if q.get('section') != sn])
+                            save_bank(subjects=subs, questions=remaining,
+                                      message=f"Remove set {sn} from {subj}")
+                        _confirm_button("Remove set", f"rmset_{s['name']}_{set_name}", _drop_set)
+
+            with st.form(f"addset_{s['name']}", clear_on_submit=True):
+                new_set = st.text_input("Add a set to this subject", placeholder="e.g. Unit 2")
+                if st.form_submit_button("Add set"):
+                    err = bank.validate_name(new_set, bank.all_set_names(subjects))
+                    if err:
+                        st.error(err)
+                    else:
+                        s['sets'].append(new_set.strip())
+                        save_bank(subjects=subjects, message=f"Add set {new_set.strip()} to {s['name']}")
+                        st.rerun()
+
+            n = subject_counts.get(s['name'], 0)
+            def _drop_subject(subj=s['name']):
+                subs = [x for x in load_subjects() if x['name'] != subj]
+                remaining = bank.renumber([q for q in load_questions() if q.get('subject') != subj])
+                save_bank(subjects=subs, questions=remaining, message=f"Delete subject {subj}")
+            _confirm_button(f"Delete subject {s['name']} and its {n} questions",
+                            f"rmsubj_{s['name']}", _drop_subject)
+
+    st.markdown("### Add a subject")
+    with st.form("add_subject", clear_on_submit=True):
+        name = st.text_input("Subject name", placeholder="e.g. Physics")
+        sets_raw = st.text_input("Sets (optional, comma-separated)",
+                                 placeholder="Leave empty for a single set with the subject's name")
+        if st.form_submit_button("Add subject", type="primary"):
+            err = bank.validate_name(name, [s['name'] for s in subjects])
+            sets = [x.strip() for x in sets_raw.split(',') if x.strip()] or [(name or '').strip()]
+            existing_sets = bank.all_set_names(subjects)
+            if not err:
+                for sn in sets:
+                    err = bank.validate_name(sn, existing_sets)
+                    if err:
+                        err = f"Set: {err}"
+                        break
+                    existing_sets.append(sn)
+            if err:
+                st.error(err)
+            else:
+                subjects.append({"name": name.strip(), "sets": sets})
+                save_bank(subjects=subjects, message=f"Add subject {name.strip()}")
+                st.rerun()
+
+
+def admin_upload_tab():
+    subjects = load_subjects()
+    if not subjects:
+        st.info("Add a subject first.")
+        return
+
+    st.markdown("### Upload a question PDF")
+    st.caption("Text PDFs (including two-column question tables) parse instantly; scanned PDFs fall back to OCR. "
+               "Expected per question: a number, options A–D, an `Answer:` line and optionally `Marks:`.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        subject = st.selectbox("Subject", [s['name'] for s in subjects], key="up_subject")
+    sets = next(s['sets'] for s in subjects if s['name'] == subject)
+    with c2:
+        set_name = st.selectbox("Set", sets, key="up_set")
+
+    if set_name in ("EVS", "EST"):
+        st.caption("EVS/EST sections are auto-detected from headers in the PDF.")
+
+    uploaded = st.file_uploader("Choose a PDF file", type=['pdf'], key="up_file")
+    if uploaded is not None and st.button("Parse PDF", type="primary", use_container_width=True):
+        from parse_pdf import parse_pdf_detailed
+        status_box, progress_bar = st.empty(), st.empty()
+        status_box.info("⏳ Extracting text from PDF...")
+
+        def on_progress(current, total):
+            progress_bar.progress(current / total, text=f"OCR: page {current} / {total}")
+
+        try:
+            result = parse_pdf_detailed(uploaded.read(), default_section=set_name, progress_cb=on_progress)
+        except Exception as e:
+            status_box.empty()
+            progress_bar.empty()
+            st.error(f"Error parsing PDF: {e}")
+            return
+        status_box.empty()
+        progress_bar.empty()
+
+        mapping = bank.set_to_subject_map(subjects)
+        for q in result['questions']:
+            # Keep an auto-detected EVS/EST header only if it names a known set
+            if q.get('section') not in mapping:
+                q['section'] = set_name
+            q['subject'] = mapping.get(q['section'], subject)
+        st.session_state['parsed'] = dict(result, subject=subject, set=set_name, pdf_name=uploaded.name)
+        st.rerun()
+
+    parsed = st.session_state.get('parsed')
+    if not parsed:
+        return
+
+    new_qs, skipped = parsed['questions'], parsed['skipped']
+    st.markdown("---")
+    if not new_qs:
+        st.error("No questions could be parsed from this PDF.")
+        with st.expander("Raw extracted text (first 3000 chars)"):
+            st.caption(f"Extractor: {parsed['extractor']}")
+            st.code((parsed['raw_text'] or '(empty)')[:3000])
+        if st.button("Clear"):
+            st.session_state.pop('parsed', None)
+            st.rerun()
+        return
+
+    st.subheader(f"{parsed['pdf_name']} → {parsed['subject']} / {parsed['set']}")
+    m1 = sum(1 for q in new_qs if q.get('marks', 1) == 1)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Parsed", len(new_qs))
+    c2.metric("Skipped", len(skipped))
+    c3.metric("1-mark / other", f"{m1} / {len(new_qs) - m1}")
+    c4.metric("Extractor", parsed['extractor'])
+
+    if skipped:
+        with st.expander(f"{len(skipped)} question(s) skipped"):
+            for num, reason in skipped:
+                st.write(f"Q{num}: {reason}")
+
+    st.markdown("**Preview (first 5):**")
+    for i, q in enumerate(new_qs[:5]):
+        with st.expander(f"Q{i+1}: {q['question'][:80]}"):
+            for key in sorted(q['options']):
+                st.markdown(f"{'✅ ' if key == q['answer'] else ''}**{key}.** {q['options'][key]}")
+            st.caption(f"Set: {q['section']} | Marks: {q.get('marks', 1)} | Answer: {q['answer']}")
+
+    target_sets = {q['section'] for q in new_qs}
+    existing = load_questions()
+    in_target = sum(1 for q in existing if q.get('section') in target_sets)
+
+    def _finish(questions, msg):
+        save_bank(questions=bank.renumber(questions), message=msg)
+        st.session_state.pop('parsed', None)
+        st.rerun()
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button(f"Add {len(new_qs)} to {', '.join(sorted(target_sets))}", type="primary", use_container_width=True):
+            _finish(existing + new_qs, f"Add {len(new_qs)} questions from {parsed['pdf_name']}")
+    with c2:
+        if st.button(f"Replace the {in_target} in {', '.join(sorted(target_sets))}", use_container_width=True):
+            kept = [q for q in existing if q.get('section') not in target_sets]
+            _finish(kept + new_qs, f"Replace {', '.join(sorted(target_sets))} with {parsed['pdf_name']}")
+    with c3:
+        if st.button("Cancel", use_container_width=True):
+            st.session_state.pop('parsed', None)
+            st.rerun()
+
+
+def admin_bank_tab():
+    subjects = load_subjects()
+    questions = load_questions()
+    set_counts = count_by(questions, 'section')
+
+    st.markdown(f"### Question bank — {len(questions)} questions")
+    for s in subjects:
+        st.markdown(f"**{s['name']}**")
+        for set_name in s['sets']:
+            n = set_counts.get(set_name, 0)
+            c1, c2 = st.columns([3, 1])
+            c1.write(f"{set_name} — {n} questions")
+            if n:
+                with c2:
+                    def _clear(sn=set_name, cnt=n):
+                        remaining = bank.renumber([q for q in load_questions() if q.get('section') != sn])
+                        save_bank(questions=remaining, message=f"Delete {cnt} questions from {sn}")
+                    _confirm_button(f"Delete {n}", f"clear_{set_name}", _clear)
+
+    known = set(bank.all_set_names(subjects))
+    orphans = {sec: n for sec, n in set_counts.items() if sec not in known}
+    if orphans:
+        st.markdown("**Not in any subject**")
+        for sec, n in orphans.items():
+            c1, c2 = st.columns([3, 1])
+            c1.write(f"{sec} — {n} questions")
+            with c2:
+                def _clear_orphan(sn=sec):
+                    remaining = bank.renumber([q for q in load_questions() if q.get('section') != sn])
+                    save_bank(questions=remaining, message=f"Delete orphan set {sn}")
+                _confirm_button(f"Delete {n}", f"clear_orphan_{sec}", _clear_orphan)
+
+    st.download_button("Download questions.json", json.dumps(questions, indent=2, ensure_ascii=False),
+                       file_name="questions.json", mime="application/json")
 
 
 # --------------- DASHBOARD ---------------
@@ -919,7 +1032,7 @@ def dashboard_page():
 def sidebar(all_questions):
     """Render sidebar with navigation."""
     with st.sidebar:
-        st.markdown("### 🌿 EVS & EST Quiz")
+        st.markdown("### 🌿 Quiz Engine")
         st.markdown("---")
 
         # Navigation
@@ -928,8 +1041,8 @@ def sidebar(all_questions):
             navigate('home')
             st.rerun()
 
-        if st.button("📄 Upload PDF", use_container_width=True):
-            navigate('upload')
+        if st.button("🛠️ Admin", use_container_width=True):
+            navigate('admin')
             st.rerun()
 
         if st.button("📊 Dashboard", use_container_width=True):
@@ -953,15 +1066,14 @@ def sidebar(all_questions):
             st.markdown("---")
 
         st.markdown("**Question Bank:**")
-        evs_count  = sum(1 for q in all_questions if q.get('section') == 'EVS')
-        est_count  = sum(1 for q in all_questions if q.get('section') == 'EST')
-        kido_counts = {s: sum(1 for q in all_questions if q.get('section') == s)
-                       for s in ['KIDO-01', 'KIDO-02', 'KIDO-03', 'KIDO-04', 'KIDO-05']}
+        subject_counts = count_by(all_questions, 'subject')
+        set_counts = count_by(all_questions, 'section')
         st.markdown(f"- Total: {len(all_questions)}")
-        st.markdown(f"- EVS: {evs_count}")
-        st.markdown(f"- EST: {est_count}")
-        for kset, cnt in kido_counts.items():
-            st.markdown(f"- {kset}: {cnt}")
+        for subj in load_subjects():
+            st.markdown(f"- {subj['name']}: {subject_counts.get(subj['name'], 0)}")
+            if len(subj['sets']) > 1:
+                for set_name in subj['sets']:
+                    st.markdown(f"    - {set_name}: {set_counts.get(set_name, 0)}")
 
         # Quick stats from dashboard
         dash_stats = get_dashboard_stats()
@@ -982,8 +1094,8 @@ def main():
 
     page = st.session_state.page
 
-    if page == 'upload':
-        pdf_upload_page()
+    if page == 'admin':
+        admin_page()
     elif page == 'dashboard':
         dashboard_page()
     elif page == 'quiz' and st.session_state.quiz_started:

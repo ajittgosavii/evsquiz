@@ -1,0 +1,36 @@
+[
+  {
+    "name": "EVS",
+    "sets": [
+      "EVS"
+    ]
+  },
+  {
+    "name": "EST",
+    "sets": [
+      "EST"
+    ]
+  },
+  {
+    "name": "KIDO",
+    "sets": [
+      "KIDO-01",
+      "KIDO-02",
+      "KIDO-03",
+      "KIDO-04",
+      "KIDO-05"
+    ]
+  },
+  {
+    "name": "Management",
+    "sets": [
+      "Management"
+    ]
+  },
+  {
+    "name": "Emerging Trends",
+    "sets": [
+      "Emerging Trends"
+    ]
+  }
+]

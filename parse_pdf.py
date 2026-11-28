@@ -73,18 +73,20 @@ def _clean_lines(text):
 def parse_questions_from_text(text, default_section="EVS"):
     """Parse questions from extracted/OCR text. Returns list of question dicts."""
     questions = []
-    lines = _clean_lines(text)
+    lines = _clean_lines(fix_mojibake(text))
     current_section = default_section
+    # EVS/EST header auto-detection only applies to the combined EVS/EST papers
+    detect_sections = default_section in ("EVS", "EST")
 
     i = 0
     while i < len(lines):
         line = lines[i]
 
-        if _SEC_EST.search(line):
+        if detect_sections and _SEC_EST.search(line):
             current_section = "EST"
             i += 1
             continue
-        if _SEC_EVS.search(line):
+        if detect_sections and _SEC_EVS.search(line):
             current_section = "EVS"
             i += 1
             continue
@@ -279,6 +281,121 @@ def _extract_text_ocr(source, progress_cb=None):
         )
 
 
+# ── Table-layout PDFs (question bank exports) ─────────────────────────────────
+#
+# Many exam question banks are exported as a 2-column table:
+#   | 1       | Question text ...        |
+#   | A.      | option text              |
+#   | Answer  | optionb                  |
+#   | Marks:  | 1                        |
+# Line-based extraction scrambles these (the number sits mid-cell), so read the
+# table cells directly.
+
+_FIGURE_RE = re.compile(r'\b(figure|fig\.|diagram)\b', re.IGNORECASE)
+_TBL_OPT_RE = re.compile(r'^\(?([A-Ea-e])[.)]?$')
+_TBL_ANS_RE = re.compile(r'(?:option)?\s*\(?([A-Ea-e])\)?\s*$', re.IGNORECASE)
+
+
+def fix_mojibake(s):
+    """Repair UTF-8 text that was decoded as cp1252 (e.g. 'â€™' -> '’')."""
+    if not s or ('â' not in s and 'Ã' not in s and '(cid:' not in s):
+        return s
+    # 0x9D has no cp1252 glyph, so PDFs render it as "(cid:157)"
+    s = s.replace('â€(cid:157)', '”')
+    s = re.sub(r'\(cid:\d+\)', '', s)
+
+    def _decode_run(m):
+        run = m.group(0)
+        for _ in range(3):
+            try:
+                fixed = run.encode('cp1252').decode('utf-8')
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                break
+            if fixed == run:
+                break
+            run = fixed
+        return run
+
+    # Decode each run of non-ASCII characters separately so one bad run
+    # doesn't stop the rest of the string from being repaired.
+    return re.sub(r'[^\x00-\x7f]+', _decode_run, s)
+
+
+def _cell(c):
+    return fix_mojibake(' '.join((c or '').split()))
+
+
+def _table_rows(source):
+    import pdfplumber
+    rows = []
+    with pdfplumber.open(io.BytesIO(source) if isinstance(source, bytes) else source) as pdf:
+        for page in pdf.pages:
+            for table in page.extract_tables():
+                for row in table:
+                    cells = [_cell(c) for c in row if c is not None]
+                    if len(cells) >= 2:
+                        rows.append((cells[0], ' '.join(cells[1:]).strip()))
+    return rows
+
+
+def parse_questions_from_table_rows(rows, default_section="EVS"):
+    """Returns (questions, skipped) where skipped lists (number, reason)."""
+    questions, skipped = [], []
+    cur = None
+    last = None  # 'q' or option key: where a label-less continuation row goes
+
+    def flush():
+        if cur is None:
+            return
+        num = cur['num']
+        if len(cur['options']) < 2:
+            skipped.append((num, 'fewer than 2 options'))
+        elif not cur['answer'] or cur['answer'] not in cur['options']:
+            skipped.append((num, 'missing or invalid answer'))
+        elif _FIGURE_RE.search(cur['question']):
+            skipped.append((num, 'refers to a figure that is not in the PDF text'))
+        else:
+            questions.append({
+                "id": len(questions) + 1,
+                "section": default_section,
+                "question": cur['question'].strip(),
+                "options": dict(sorted(cur['options'].items())),
+                "answer": cur['answer'],
+                "marks": cur['marks'],
+            })
+
+    for label, text in rows:
+        lab = label.strip()
+        if re.fullmatch(r'\d+', lab):
+            flush()
+            cur = {'num': int(lab), 'question': text, 'options': {}, 'answer': None, 'marks': 1}
+            last = 'q'
+            continue
+        if cur is None:
+            continue
+        om = _TBL_OPT_RE.match(lab)
+        if om:
+            cur['options'][om.group(1).upper()] = text
+            last = om.group(1).upper()
+        elif lab.lower().startswith(('answer', 'ans')):
+            am = _TBL_ANS_RE.search(text)
+            cur['answer'] = am.group(1).upper() if am else None
+            last = None
+        elif lab.lower().startswith('marks'):
+            mm = re.search(r'\d+', text)
+            if mm:
+                cur['marks'] = int(mm.group())
+            last = None
+        elif lab == '' and text:
+            # Row continued from the previous page
+            if last == 'q':
+                cur['question'] += ' ' + text
+            elif last in cur['options']:
+                cur['options'][last] += ' ' + text
+    flush()
+    return questions, skipped
+
+
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def _is_empty(text):
@@ -293,6 +410,27 @@ def parse_from_pdf(pdf_path, default_section="EVS"):
     return questions
 
 
+def parse_pdf_detailed(pdf_bytes, default_section="EVS", progress_cb=None):
+    """
+    Parse a PDF, trying table layout first and falling back to text/OCR.
+
+    Returns dict: questions, raw_text, extractor, skipped [(number, reason)].
+    """
+    try:
+        rows = _table_rows(pdf_bytes)
+    except Exception:
+        rows = []
+    if rows:
+        t_questions, skipped = parse_questions_from_table_rows(rows, default_section)
+        if len(t_questions) >= 3:
+            raw = "\n".join(f"{a} | {b}" for a, b in rows[:200])
+            return {"questions": t_questions, "raw_text": raw,
+                    "extractor": "pdfplumber/table", "skipped": skipped}
+
+    questions, text, extractor = _parse_text_pipeline(pdf_bytes, default_section, progress_cb)
+    return {"questions": questions, "raw_text": text, "extractor": extractor, "skipped": []}
+
+
 def parse_from_pdf_bytes(pdf_bytes, default_section="EVS", progress_cb=None):
     """
     Parse questions from PDF bytes.
@@ -300,6 +438,11 @@ def parse_from_pdf_bytes(pdf_bytes, default_section="EVS", progress_cb=None):
     Returns (questions, raw_text, extractor_name).
     progress_cb(current_page, total_pages) is called during OCR (optional).
     """
+    r = parse_pdf_detailed(pdf_bytes, default_section, progress_cb)
+    return r["questions"], r["raw_text"], r["extractor"]
+
+
+def _parse_text_pipeline(pdf_bytes, default_section="EVS", progress_cb=None):
     # 1. pdfplumber
     try:
         text = _extract_text_pdfplumber(pdf_bytes)
